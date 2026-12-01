@@ -1,0 +1,323 @@
+//! carobd: reads a car's engine data through an ELM327-compatible OBD adapter (OBDLink MX+
+//! over Bluetooth, a USB adapter, or the built-in simulator over TCP) and publishes it as
+//! `engine` events on a local socket for apps such as gauges and cartop.
+
+mod elm;
+mod pids;
+mod profile;
+mod publish;
+mod rfcomm;
+mod serial;
+mod sim;
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+
+use profile::Profile;
+use publish::Publisher;
+
+const USAGE: &str = "\
+usage: carobd (--bt ADDRESS [--channel N] | --serial PATH [--baud N] | --tcp HOST:PORT) [--socket PATH] [--once]
+       carobd sim [--listen HOST:PORT] [--without PID,...]
+
+  --bt ADDRESS    a paired Bluetooth Classic adapter, such as the OBDLink MX+ (channel 1)
+  --serial PATH   a USB adapter or /dev/rfcomm0 (baud 115200)
+  --tcp ADDR      a Wi-Fi adapter or the simulator (127.0.0.1:35000)
+  --socket PATH   where apps read engine events ($XDG_RUNTIME_DIR/carscreen/obd.sock)
+  --once          read every supported value once, print it as JSON and exit
+  sim             an ELM327 stand-in in a running car, for testing without one
+  --without       PIDs the simulated car does not support, in hex (5C for oil temperature)";
+
+enum Link {
+    Bluetooth(String, u8),
+    Serial(PathBuf, u32),
+    Tcp(String),
+}
+
+/// Slow readings (temperatures, fuel, battery) are read this often; fast ones every cycle.
+const SLOW_EVERY: Duration = Duration::from_secs(2);
+/// At most five updates a second: enough for a needle, and a fast adapter (or the simulator)
+/// does not flood the apps.
+const CYCLE: Duration = Duration::from_millis(200);
+const RETRY: Duration = Duration::from_secs(3);
+/// A reading that fails this many times in a row is asked only every BACKOFF.
+const FAILS_BEFORE_BACKOFF: u32 = 10;
+const BACKOFF: Duration = Duration::from_secs(30);
+/// How often the `obd` event is sent again with the latest learned ranges.
+const RANGES_EVERY: Duration = Duration::from_secs(15);
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("sim") {
+        args.next();
+        let mut options = sim::Options { listen: "127.0.0.1:35000".into(), without: Vec::new() };
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--listen" => options.listen = args.next().context("--listen HOST:PORT")?,
+                "--without" => {
+                    options.without = args
+                        .next()
+                        .context("--without PID,...")?
+                        .split(',')
+                        .map(|p| u8::from_str_radix(p.trim().trim_start_matches("0x"), 16))
+                        .collect::<Result<_, _>>()
+                        .context("PIDs in hex, such as 5C")?
+                }
+                _ => bail!("unknown argument {arg}\n{USAGE}"),
+            }
+        }
+        return sim::run(options);
+    }
+
+    let (mut link, mut socket, mut once, mut channel, mut baud) = (None, publish::default_path(), false, 1u8, 115200u32);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bt" => link = Some(Link::Bluetooth(args.next().context("--bt ADDRESS")?, 0)),
+            "--channel" => channel = args.next().context("--channel N")?.parse()?,
+            "--serial" => link = Some(Link::Serial(args.next().context("--serial PATH")?.into(), 0)),
+            "--baud" => baud = args.next().context("--baud N")?.parse()?,
+            "--tcp" => link = Some(Link::Tcp(args.next().context("--tcp HOST:PORT")?)),
+            "--socket" => socket = args.next().context("--socket PATH")?.into(),
+            "--once" => once = true,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            _ => bail!("unknown argument {arg}\n{USAGE}"),
+        }
+    }
+    let link = match link.context(USAGE)? {
+        Link::Bluetooth(a, _) => Link::Bluetooth(a, channel),
+        Link::Serial(p, _) => Link::Serial(p, baud),
+        tcp => tcp,
+    };
+
+    if once {
+        let mut elm = elm::Elm::new(open(&link)?);
+        let identity = elm.init()?;
+        let mut session = Session::start(&mut elm, None)?;
+        let mut values = Map::new();
+        session.read(&mut elm, true, &mut values)?;
+        session.profile.save(true);
+        let out = json!({"adapter": identity.adapter, "protocol": session.protocol,
+                         "car": session.profile.car, "supported": session.names(), "values": values,
+                         "learned": session.profile.ranges()});
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    let publisher = Publisher::start(&socket)?;
+    eprintln!("carobd: publishing on {}", publisher.path().display());
+    // A plain flag: the loop notices within one cycle, and the publisher's Drop removes the
+    // socket file on the way out.
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe { libc::signal(signal, on_signal as *const () as libc::sighandler_t) };
+    }
+    loop {
+        if STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        match run(&link, &publisher) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("carobd: {e:#}; trying again in {}s", RETRY.as_secs());
+                publisher.publish("obd", json!({"state": "disconnected", "error": format!("{e:#}")}));
+                publisher.publish("engine", json!({"stale": true}));
+            }
+        }
+        thread::sleep(RETRY);
+    }
+}
+
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+trait Io: Read + Write {}
+impl<T: Read + Write> Io for T {}
+
+fn open(link: &Link) -> Result<Box<dyn Io>> {
+    Ok(match link {
+        Link::Bluetooth(address, channel) => Box::new(
+            rfcomm::Rfcomm::connect(address, *channel)
+                .with_context(|| format!("connecting to {address} over Bluetooth (paired and in range?)"))?,
+        ),
+        Link::Serial(path, baud) => {
+            Box::new(serial::Serial::open(path, *baud).with_context(|| format!("opening {}", path.display()))?)
+        }
+        Link::Tcp(address) => {
+            let stream = TcpStream::connect(address).with_context(|| format!("connecting to {address}"))?;
+            stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+            // One short command, one short answer: don't let Nagle hold either back.
+            stream.set_nodelay(true)?;
+            Box::new(stream)
+        }
+    })
+}
+
+/// What the car supports, found once per connection, and what carobd has learned about it.
+struct Session {
+    pids: Vec<&'static pids::Pid>,
+    protocol: String,
+    /// The car has a boost sensor (PID 70), so manifold pressure can be read slowly.
+    boost_sensor: bool,
+    profile: Profile,
+    /// Per PID: failures in a row this session, and when it was last asked.
+    fails: std::collections::HashMap<u8, (u32, Instant)>,
+}
+
+impl Session {
+    /// `profiles` overrides where car profiles live (tests).
+    fn start<T: Read + Write>(elm: &mut elm::Elm<T>, profiles: Option<PathBuf>) -> Result<Self> {
+        // The first request makes the adapter find the car's protocol.
+        if elm.read_pid(0x00, true)?.is_none() {
+            bail!("the car does not answer OBD requests (ignition on?)");
+        }
+        let protocol = elm.protocol();
+        // Label every answer with its module, so the engine's value wins over another
+        // module's answer to the same request; if that breaks the answers, go without.
+        if elm.label_modules(&protocol) && elm.read_pid_all(0x00, false)?.is_empty() {
+            eprintln!("carobd: answers stopped with headers on; going without");
+            elm.unlabel_modules();
+        }
+        // Every module's list counts: a reading only another module offers is still read.
+        let mut supported = Vec::new();
+        let mut base = 0u8;
+        loop {
+            let answers = elm.read_pid_all(base, false)?;
+            let mut more = false;
+            for (module, bitmap) in &answers {
+                let pids = pids::supported(base, bitmap);
+                more |= pids.contains(&(base + 0x20));
+                if !module.is_empty() {
+                    eprintln!("carobd: module {module} supports {}", pids.iter().map(|p| format!("{p:02X}")).collect::<Vec<_>>().join(" "));
+                }
+                supported.extend(pids);
+            }
+            // The last PID of a range says whether the next range exists.
+            if !more || base >= 0xC0 {
+                break;
+            }
+            base += 0x20;
+        }
+        // The VIN tells cars apart, so each keeps its own profile.
+        let vin = elm.read_vin().unwrap_or(None);
+        let car = vin.clone().unwrap_or_else(|| "unknown".to_owned());
+        match &vin {
+            Some(v) => eprintln!("carobd: car {}… (VIN)", &v[..3]),
+            None => eprintln!("carobd: the car gives no VIN; learning into the shared profile"),
+        }
+        let mut profile = Profile::load(&car, profiles);
+        // Readings this car has never answered are asked once now, in case that changed,
+        // and skipped if they still do not answer.
+        let mut pids = Vec::new();
+        for pid in pids::PIDS.iter().filter(|p| supported.contains(&p.pid)) {
+            if profile.never_answers(pid.key) {
+                let answer = elm
+                    .read_pid(pid.pid, false)?
+                    .and_then(|d| if d.len() >= pid.bytes { (pid.decode)(&d) } else { None });
+                profile.record(pid.key, answer);
+                if answer.is_none() {
+                    eprintln!("carobd: skipping {} (never answered in this car)", pid.key);
+                    continue;
+                }
+            }
+            pids.push(pid);
+        }
+        Ok(Self { pids, protocol, boost_sensor: supported.contains(&0x70), profile, fails: Default::default() })
+    }
+
+    fn names(&self) -> Vec<&'static str> {
+        self.pids.iter().map(|p| p.key).collect()
+    }
+
+    /// Reads the fast PIDs, and the slow ones when `slow`, into `values`.
+    fn read<T: Read + Write>(&mut self, elm: &mut elm::Elm<T>, slow: bool, values: &mut Map<String, Value>) -> Result<()> {
+        for pid in self.pids.clone() {
+            let fast = pid.fast && !(pid.pid == 0x0B && self.boost_sensor);
+            if !fast && !slow {
+                continue;
+            }
+            // A reading that keeps failing is asked less often, so it does not slow the rest.
+            if let Some((fails, last)) = self.fails.get(&pid.pid)
+                && *fails >= FAILS_BEFORE_BACKOFF
+                && last.elapsed() < BACKOFF
+            {
+                continue;
+            }
+            let value = elm
+                .read_pid(pid.pid, false)?
+                .and_then(|d| if d.len() >= pid.bytes { (pid.decode)(&d) } else { None });
+            self.profile.record(pid.key, value);
+            let entry = self.fails.entry(pid.pid).or_insert((0, Instant::now()));
+            entry.1 = Instant::now();
+            match value {
+                Some(v) => {
+                    entry.0 = 0;
+                    values.insert(pid.key.into(), json!(v));
+                }
+                None => {
+                    entry.0 += 1;
+                    if entry.0 == FAILS_BEFORE_BACKOFF {
+                        eprintln!("carobd: {} stopped answering; asking every {}s", pid.key, BACKOFF.as_secs());
+                    }
+                }
+            }
+        }
+        pids::derive(values);
+        for key in ["boost_kpa", "torque_nm"] {
+            if let Some(v) = values.get(key).and_then(Value::as_f64) {
+                self.profile.record_range(key, v);
+            }
+        }
+        self.profile.save(false);
+        Ok(())
+    }
+}
+
+/// One connection: set the adapter up, find what the car supports, then read until it fails.
+fn run(link: &Link, publisher: &Publisher) -> Result<()> {
+    let mut elm = elm::Elm::new(open(link)?);
+    let identity = elm.init()?;
+    let mut session = Session::start(&mut elm, None)?;
+    eprintln!("carobd: {} on {}; reading {}", identity.adapter, session.protocol, session.names().join(", "));
+    let status = |session: &Session| {
+        json!({"state": "connected", "adapter": identity.adapter, "protocol": session.protocol,
+               "car": session.profile.car, "supported": session.names(), "ranges": session.profile.ranges()})
+    };
+    publisher.publish("obd", status(&session));
+    let mut values = Map::new();
+    let mut last_slow: Option<Instant> = None;
+    let mut last_status = Instant::now();
+    let result = loop {
+        if STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            break Ok(());
+        }
+        if last_status.elapsed() >= RANGES_EVERY {
+            publisher.publish("obd", status(&session));
+            last_status = Instant::now();
+        }
+        let cycle = Instant::now();
+        let slow = last_slow.is_none_or(|t| t.elapsed() >= SLOW_EVERY);
+        if slow {
+            last_slow = Some(Instant::now());
+        }
+        if let Err(e) = session.read(&mut elm, slow, &mut values) {
+            break Err(e);
+        }
+        publisher.publish("engine", Value::Object(values.clone()));
+        thread::sleep(CYCLE.saturating_sub(cycle.elapsed()));
+    };
+    // Whatever ended the connection, keep what was learned.
+    session.profile.save(true);
+    result
+}

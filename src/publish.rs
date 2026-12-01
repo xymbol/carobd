@@ -1,0 +1,144 @@
+//! The socket apps read: one JSON object per line, as carscreen's events socket (carscreen
+//! libs/events). A new client gets `hello`, then the latest `obd` and `engine` events, then
+//! live ones. A client more than 256 lines behind is dropped.
+
+use std::io::Write;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+
+const BACKLOG: usize = 256;
+
+#[derive(Default)]
+struct Shared {
+    clients: Vec<SyncSender<String>>,
+    latest: Vec<(String, String)>,
+}
+
+pub struct Publisher {
+    shared: Arc<Mutex<Shared>>,
+    path: PathBuf,
+}
+
+pub fn default_path() -> PathBuf {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
+    runtime.join("carscreen").join("obd.sock")
+}
+
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// One event line: `event`, `t`, then `fields`.
+pub fn line(kind: &str, fields: Value) -> String {
+    let mut object = Map::new();
+    object.insert("event".into(), kind.into());
+    object.insert("t".into(), json!((now() * 1000.0).round() / 1000.0));
+    if let Value::Object(fields) = fields {
+        object.extend(fields);
+    }
+    let mut s = Value::Object(object).to_string();
+    s.push('\n');
+    s
+}
+
+impl Publisher {
+    pub fn start(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        if path.exists() {
+            if UnixStream::connect(path).is_ok() {
+                bail!("{} is served by another process", path.display());
+            }
+            std::fs::remove_file(path)?;
+        }
+        let listener = UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+        let publisher = Self { shared: Arc::default(), path: path.to_owned() };
+        let shared = publisher.shared.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (tx, rx) = sync_channel::<String>(BACKLOG);
+                let mut first = line("hello", json!({"version": "0.1.0", "source": "carobd"}));
+                {
+                    let mut s = shared.lock().unwrap();
+                    for (_, l) in &s.latest {
+                        first.push_str(l);
+                    }
+                    s.clients.push(tx);
+                }
+                thread::spawn(move || {
+                    let mut stream = stream;
+                    if stream.write_all(first.as_bytes()).is_err() {
+                        return;
+                    }
+                    for l in rx {
+                        if stream.write_all(l.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Ok(publisher)
+    }
+
+    pub fn publish(&self, kind: &str, fields: Value) {
+        let l = line(kind, fields);
+        let mut s = self.shared.lock().unwrap();
+        match s.latest.iter_mut().find(|(k, _)| k == kind) {
+            Some(slot) => slot.1 = l.clone(),
+            None => s.latest.push((kind.to_owned(), l.clone())),
+        }
+        s.clients.retain(|tx| match tx.try_send(l.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => false,
+        });
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    #[test]
+    fn hello_snapshot_and_live() {
+        let dir = std::env::temp_dir().join(format!("carobd-test-{}", std::process::id()));
+        let path = dir.join("obd.sock");
+        let p = Publisher::start(&path).unwrap();
+        p.publish("engine", json!({"rpm": 800.0}));
+        let stream = UnixStream::connect(&path).unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let next = |l: Option<std::io::Result<String>>| serde_json::from_str::<Value>(&l.unwrap().unwrap()).unwrap();
+        assert_eq!(next(lines.next())["event"], "hello");
+        assert_eq!(next(lines.next())["rpm"], 800.0);
+        // Give the server a moment to register the client before the live event.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        p.publish("engine", json!({"rpm": 2150.0}));
+        assert_eq!(next(lines.next())["rpm"], 2150.0);
+        drop(p);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir(&dir);
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "carobd"
+version = "0.1.0"
+edition = "2024"
+description = "Reads engine data from an ELM327 OBD-II adapter and publishes it for carscreen's apps"
+license = "MIT"
+repository = "https://github.com/xymbol/carobd"
+
+[dependencies]
+anyhow = "1.0.105"
+libc = "0.2.191"
+serde_json = "1.0.154"
