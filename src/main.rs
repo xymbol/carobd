@@ -24,7 +24,7 @@ use publish::Publisher;
 
 const USAGE: &str = "\
 usage: carobd (--bt ADDRESS [--channel N] | --serial PATH [--baud N] | --tcp HOST:PORT) [--socket PATH] [--once]
-       carobd sim [--listen HOST:PORT] [--without PID,...]
+       carobd sim [--listen HOST:PORT] [--without PID,...] [--mil CODE,...]
 
   --bt ADDRESS    a paired Bluetooth Classic adapter, such as the OBDLink MX+ (channel 1)
   --serial PATH   a USB adapter or /dev/rfcomm0 (baud 115200)
@@ -32,7 +32,8 @@ usage: carobd (--bt ADDRESS [--channel N] | --serial PATH [--baud N] | --tcp HOS
   --socket PATH   where apps read engine events ($XDG_RUNTIME_DIR/carscreen/obd.sock)
   --once          read every supported value once, print it as JSON and exit
   sim             an ELM327 stand-in in a running car, for testing without one
-  --without       PIDs the simulated car does not support, in hex (5C for oil temperature)";
+  --without       PIDs the simulated car does not support, in hex (5C for oil temperature)
+  --mil           trouble codes that light the simulated car's check engine light (P0171,P0300)";
 
 enum Link {
     Bluetooth(String, u8),
@@ -51,12 +52,14 @@ const FAILS_BEFORE_BACKOFF: u32 = 10;
 const BACKOFF: Duration = Duration::from_secs(30);
 /// How often the `obd` event is sent again with the latest learned ranges.
 const RANGES_EVERY: Duration = Duration::from_secs(15);
+/// How often the check engine light and the trouble codes are read.
+const CHECK_EVERY: Duration = Duration::from_secs(30);
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     if args.peek().map(String::as_str) == Some("sim") {
         args.next();
-        let mut options = sim::Options { listen: "127.0.0.1:35000".into(), without: Vec::new() };
+        let mut options = sim::Options { listen: "127.0.0.1:35000".into(), without: Vec::new(), codes: Vec::new() };
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--listen" => options.listen = args.next().context("--listen HOST:PORT")?,
@@ -68,6 +71,14 @@ fn main() -> Result<()> {
                         .map(|p| u8::from_str_radix(p.trim().trim_start_matches("0x"), 16))
                         .collect::<Result<_, _>>()
                         .context("PIDs in hex, such as 5C")?
+                }
+                "--mil" => {
+                    options.codes = args
+                        .next()
+                        .context("--mil CODE,...")?
+                        .split(',')
+                        .map(|c| sim::code_bytes(c).with_context(|| format!("{c:?} is not a trouble code, such as P0171")))
+                        .collect::<Result<_>>()?
                 }
                 _ => bail!("unknown argument {arg}\n{USAGE}"),
             }
@@ -104,10 +115,14 @@ fn main() -> Result<()> {
         let mut session = Session::start(&mut elm, None)?;
         let mut values = Map::new();
         session.read(&mut elm, true, &mut values)?;
+        let trouble = session.check(&mut elm)?;
         session.profile.save(true);
-        let out = json!({"adapter": identity.adapter, "protocol": session.protocol,
-                         "car": session.profile.car, "supported": session.names(), "values": values,
-                         "learned": session.profile.ranges()});
+        let mut out = json!({"adapter": identity.adapter, "protocol": session.protocol,
+                             "car": session.profile.car, "supported": session.names(), "values": values,
+                             "learned": session.profile.ranges()});
+        if let Some(trouble) = trouble {
+            trouble.add_to(&mut out);
+        }
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
@@ -173,6 +188,26 @@ struct Session {
     profile: Profile,
     /// Per PID: failures in a row this session, and when it was last asked.
     fails: std::collections::HashMap<u8, (u32, Instant)>,
+    /// The car reports the check engine light (mode 01 PID 01).
+    status: bool,
+}
+
+/// The check engine light and the trouble codes behind it.
+#[derive(Debug, Clone, PartialEq)]
+struct Trouble {
+    mil: bool,
+    /// Stored codes (mode 03): what lights the light.
+    codes: Vec<String>,
+    /// Pending codes (mode 07): seen once, not confirmed yet.
+    pending: Vec<String>,
+}
+
+impl Trouble {
+    fn add_to(&self, event: &mut Value) {
+        event["mil"] = json!(self.mil);
+        event["codes"] = json!(self.codes);
+        event["pending"] = json!(self.pending);
+    }
 }
 
 impl Session {
@@ -233,7 +268,26 @@ impl Session {
             }
             pids.push(pid);
         }
-        Ok(Self { pids, protocol, boost_sensor: supported.contains(&0x70), profile, fails: Default::default() })
+        Ok(Self {
+            pids,
+            protocol,
+            boost_sensor: supported.contains(&0x70),
+            profile,
+            fails: Default::default(),
+            status: supported.contains(&0x01),
+        })
+    }
+
+    /// The check engine light and the codes behind it; None when the car does not report it.
+    fn check<T: Read + Write>(&mut self, elm: &mut elm::Elm<T>) -> Result<Option<Trouble>> {
+        if !self.status {
+            return Ok(None);
+        }
+        let Some((mil, count)) = elm.read_status()? else { return Ok(None) };
+        let can = self.protocol.contains("CAN");
+        let codes = if count > 0 || mil { elm.read_codes(0x03, can)? } else { Vec::new() };
+        let pending = elm.read_codes(0x07, can)?;
+        Ok(Some(Trouble { mil, codes, pending }))
     }
 
     fn names(&self) -> Vec<&'static str> {
@@ -290,21 +344,48 @@ fn run(link: &Link, publisher: &Publisher) -> Result<()> {
     let identity = elm.init()?;
     let mut session = Session::start(&mut elm, None)?;
     eprintln!("carobd: {} on {}; reading {}", identity.adapter, session.protocol, session.names().join(", "));
-    let status = |session: &Session| {
-        json!({"state": "connected", "adapter": identity.adapter, "protocol": session.protocol,
-               "car": session.profile.car, "supported": session.names(), "ranges": session.profile.ranges()})
+    let mut trouble = session.check(&mut elm)?;
+    if let Some(t) = trouble.as_ref().filter(|t| t.mil) {
+        eprintln!("carobd: check engine light on; codes {}", t.codes.join(" "));
+    }
+    let status = |session: &Session, trouble: &Option<Trouble>| {
+        let mut event = json!({"state": "connected", "adapter": identity.adapter, "protocol": session.protocol,
+                               "car": session.profile.car, "supported": session.names(),
+                               "ranges": session.profile.ranges()});
+        if let Some(t) = trouble {
+            t.add_to(&mut event);
+        }
+        event
     };
-    publisher.publish("obd", status(&session));
+    publisher.publish("obd", status(&session, &trouble));
     let mut values = Map::new();
     let mut last_slow: Option<Instant> = None;
     let mut last_status = Instant::now();
+    let mut last_check = Instant::now();
+    let mut changed = false;
     let result = loop {
         if STOP.load(std::sync::atomic::Ordering::Relaxed) {
             break Ok(());
         }
-        if last_status.elapsed() >= RANGES_EVERY {
-            publisher.publish("obd", status(&session));
+        // A change in the light goes out at once; otherwise with the ranges.
+        if last_check.elapsed() >= CHECK_EVERY {
+            last_check = Instant::now();
+            match session.check(&mut elm) {
+                Ok(now) if now != trouble => {
+                    if let Some(t) = &now {
+                        eprintln!("carobd: check engine light {}; codes {}", if t.mil { "on" } else { "off" }, t.codes.join(" "));
+                    }
+                    trouble = now;
+                    changed = true;
+                }
+                Ok(_) => {}
+                Err(e) => break Err(e),
+            }
+        }
+        if changed || last_status.elapsed() >= RANGES_EVERY {
+            publisher.publish("obd", status(&session, &trouble));
             last_status = Instant::now();
+            changed = false;
         }
         let cycle = Instant::now();
         let slow = last_slow.is_none_or(|t| t.elapsed() >= SLOW_EVERY);

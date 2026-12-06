@@ -21,6 +21,7 @@ the gears, cruising, braking, warming up):
 ```sh
 target/release/carobd sim                              # an ELM327 on 127.0.0.1:35000
 target/release/carobd sim --without 5C                # a car without oil temperature
+target/release/carobd sim --mil P0171,P0300           # a car with the check engine light on
 target/release/carobd --tcp 127.0.0.1:35000
 ```
 
@@ -36,6 +37,14 @@ Worked out from those: `boost_kpa`, boost as gauge pressure (the boost sensor, o
 pressure without one, minus barometric: negative is vacuum), and `torque_nm` (torque percent
 times the reference torque). Answers longer than one CAN frame (PID 70) are put back
 together.
+
+## The check engine light
+
+When the car reports it, carobd reads the check engine light at connect and every 30 s,
+with the stored trouble codes behind it and the pending ones (seen once, not confirmed yet).
+They go out in the `obd` event as `mil`, `codes` and `pending`, at once when they change,
+and in `--once`'s output. Only the emissions codes every car shares are read, from the
+engine and the transmission; airbag, ABS and body codes need the maker's own tools.
 
 ## Learning each car
 
@@ -58,7 +67,7 @@ carscreen's events socket. A new client gets `hello`, the latest `obd` and `engi
 ones:
 
 ```json
-{"event":"obd","t":1795995749.4,"state":"connected","adapter":"STN2255 v5.13.1","protocol":"AUTO, ISO 15765-4 (CAN 11/500)","car":"<VIN>","supported":["rpm","speed_kmh","coolant_c"],"ranges":{"rpm":[760,6450],"coolant_c":[21,104]}}
+{"event":"obd","t":1795995749.4,"state":"connected","adapter":"STN2255 v5.13.1","protocol":"AUTO, ISO 15765-4 (CAN 11/500)","car":"<VIN>","supported":["rpm","speed_kmh","coolant_c"],"ranges":{"rpm":[760,6450],"coolant_c":[21,104]},"mil":false,"codes":[],"pending":[]}
 {"event":"engine","t":1795995749.4,"rpm":2150,"speed_kmh":48,"load_pct":34,"throttle_pct":18,"coolant_c":89,"oil_c":95,"intake_c":28,"battery_v":14.1,"fuel_pct":62,"boost_kpa":45.2,"boost_sensor_kpa":146.2,"map_kpa":140,"baro_kpa":101,"torque_nm":175,"torque_pct":70,"torque_ref_nm":250}
 {"event":"obd","t":1795995760.1,"state":"disconnected","error":"..."}
 {"event":"engine","t":1795995760.1,"stale":true}

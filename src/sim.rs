@@ -13,24 +13,41 @@ pub struct Options {
     pub listen: String,
     /// PIDs the made-up car does not support, as many real ones do not (oil temperature).
     pub without: Vec<u8>,
+    /// Stored trouble codes, as two bytes each; any lights the check engine light.
+    pub codes: Vec<[u8; 2]>,
+}
+
+/// A trouble code's two bytes: 01 71 for P0171.
+pub fn code_bytes(code: &str) -> Option<[u8; 2]> {
+    let code = code.trim().to_ascii_uppercase();
+    let system = "PCBU".find(code.chars().next()?)? as u8;
+    let digits = code.get(1..)?;
+    if digits.len() != 4 {
+        return None;
+    }
+    let first = digits[..1].parse::<u8>().ok().filter(|d| *d < 4)?;
+    let rest = u16::from_str_radix(&digits[1..], 16).ok()?;
+    Some([(system << 6) | (first << 4) | (rest >> 8) as u8, rest as u8])
 }
 
 pub fn run(options: Options) -> anyhow::Result<()> {
     let listener = TcpListener::bind(&options.listen)?;
     eprintln!("carobd sim: an ELM327 on {}", options.listen);
-    let supported: Vec<u8> = pids::PIDS
-        .iter()
-        .map(|p| p.pid)
+    // The monitor status (01) says whether the check engine light is on.
+    let supported: Vec<u8> = std::iter::once(0x01)
+        .chain(pids::PIDS.iter().map(|p| p.pid))
         .filter(|p| !options.without.contains(p))
         .collect();
+    let codes = options.codes;
     let started = Instant::now();
     for stream in listener.incoming() {
         let stream = stream?;
         let supported = supported.clone();
+        let codes = codes.clone();
         thread::spawn(move || {
             let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
             eprintln!("carobd sim: {peer} connected");
-            let _ = serve(stream, &supported, started);
+            let _ = serve(stream, &supported, &codes, started);
             eprintln!("carobd sim: {peer} gone");
         });
     }
@@ -43,13 +60,14 @@ struct Adapter {
     searched: bool,
     /// ATH1: answers carry the module's CAN identifier and are split into frames.
     headers: bool,
+    codes: Vec<[u8; 2]>,
 }
 
-fn serve(stream: TcpStream, supported: &[u8], started: Instant) -> std::io::Result<()> {
+fn serve(stream: TcpStream, supported: &[u8], codes: &[[u8; 2]], started: Instant) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
     let mut out = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
-    let mut adapter = Adapter { echo: true, spaces: true, searched: false, headers: false };
+    let mut adapter = Adapter { echo: true, spaces: true, searched: false, headers: false, codes: codes.to_vec() };
     out.write_all(b"ELM327 v1.5\r\r>")?;
     let mut raw = Vec::new();
     loop {
@@ -70,7 +88,10 @@ fn serve(stream: TcpStream, supported: &[u8], started: Instant) -> std::io::Resu
 fn answer(adapter: &mut Adapter, cmd: &str, supported: &[u8], t: f64) -> String {
     match cmd {
         "ATZ" => {
-            *adapter = Adapter { echo: true, spaces: true, searched: false, headers: false };
+            adapter.echo = true;
+            adapter.spaces = true;
+            adapter.searched = false;
+            adapter.headers = false;
             "\rELM327 v1.5".into()
         }
         "ATI" => "ELM327 v1.5 (carobd sim)".into(),
@@ -101,6 +122,13 @@ fn answer(adapter: &mut Adapter, cmd: &str, supported: &[u8], t: f64) -> String 
         "ATDP" => "AUTO, ISO 15765-4 (CAN 11/500)".into(),
         "ATRV" => "14.1V".into(),
         c if c.starts_with("AT") => "OK".into(),
+        // Stored codes; never pending ones. On CAN a count byte comes first.
+        "03" | "07" => {
+            let codes = if cmd == "03" { adapter.codes.clone() } else { Vec::new() };
+            let mut payload = vec![if cmd == "03" { 0x43 } else { 0x47 }, codes.len() as u8];
+            payload.extend(codes.iter().flatten());
+            frames(adapter, &payload).join("\r")
+        }
         "0902" => {
             let mut payload = vec![0x49, 0x02, 0x01];
             payload.extend(b"VF3SIMULATOR00001");
@@ -110,6 +138,10 @@ fn answer(adapter: &mut Adapter, cmd: &str, supported: &[u8], t: f64) -> String 
             let Ok(pid) = u8::from_str_radix(&c[2..], 16) else { return "?".into() };
             let data = if pid % 0x20 == 0 {
                 Some(pids::bitmap(pid, supported).to_vec())
+            } else if pid == 0x01 && supported.contains(&pid) {
+                // The light and the code count, then readiness bytes as a petrol car sends them.
+                let light = if adapter.codes.is_empty() { 0 } else { 0x80 };
+                Some(vec![light | adapter.codes.len() as u8, 0x07, 0xE5, 0x00])
             } else if supported.contains(&pid) {
                 Some(reading(pid, t))
             } else {
@@ -228,7 +260,7 @@ mod tests {
 
     #[test]
     fn answers_like_an_adapter() {
-        let mut a = Adapter { echo: true, spaces: true, searched: false, headers: false };
+        let mut a = Adapter { echo: true, spaces: true, searched: false, headers: false, codes: Vec::new() };
         let supported = [0x0C, 0x05];
         assert_eq!(answer(&mut a, "ATE0", &supported, 0.0), "OK");
         assert!(!a.echo);
@@ -245,7 +277,7 @@ mod tests {
     #[test]
     fn splits_long_answers_into_frames() {
         let supported = [0x70];
-        let mut a = Adapter { echo: false, spaces: true, searched: true, headers: true };
+        let mut a = Adapter { echo: false, spaces: true, searched: true, headers: true, codes: Vec::new() };
         let text = answer(&mut a, "0170", &supported, 0.0);
         assert!(text.starts_with("7E8 10 0C 41 70 03 "), "{text}");
         let parsed = crate::elm::parse_answers(&text.replace('\r', "\n"), 0x70, 3);
@@ -255,5 +287,26 @@ mod tests {
         let text = answer(&mut a, "0170", &supported, 0.0);
         assert!(text.starts_with("00C\r0: 41 70"), "{text}");
         assert_eq!(crate::elm::parse_answers(&text.replace('\r', "\n"), 0x70, 0).len(), 1);
+    }
+
+    // The check engine light and codes come back in the shape carobd reads.
+    #[test]
+    fn lights_the_check_engine_light() {
+        assert_eq!(code_bytes("P0171"), Some([0x01, 0x71]));
+        assert_eq!(code_bytes("u0123"), Some([0xC1, 0x23]));
+        assert_eq!(code_bytes("P5171"), None);
+        assert_eq!(code_bytes("X0171"), None);
+        let codes = vec![[0x01, 0x71], [0x03, 0x00], [0xC1, 0x23], [0x04, 0x20]];
+        let mut a = Adapter { echo: false, spaces: true, searched: true, headers: true, codes };
+        let supported = [0x01];
+        let status = answer(&mut a, "0101", &supported, 0.0).replace('\r', "\n");
+        assert_eq!(crate::elm::status(&crate::elm::parse_answers(&status, 0x01, 3)), Some((true, 4)));
+        let stored = answer(&mut a, "03", &supported, 0.0).replace('\r', "\n");
+        assert_eq!(crate::elm::parse_codes(&stored, 0x03, true, 3), ["P0171", "P0300", "U0123", "P0420"]);
+        let pending = answer(&mut a, "07", &supported, 0.0).replace('\r', "\n");
+        assert!(crate::elm::parse_codes(&pending, 0x07, true, 3).is_empty());
+        a.headers = false;
+        let stored = answer(&mut a, "03", &supported, 0.0).replace('\r', "\n");
+        assert_eq!(crate::elm::parse_codes(&stored, 0x03, true, 0).len(), 4);
     }
 }

@@ -151,6 +151,54 @@ impl<T: Read + Write> Elm<T> {
         let answer = self.command(&format!("01{pid:02X}"), if first { SLOW } else { NORMAL })?;
         Ok(parse_answers(&answer, pid, self.header_len))
     }
+
+    /// Whether any module has the check engine light on, and how many codes they store (mode
+    /// 01 PID 01); None when no module answers.
+    pub fn read_status(&mut self) -> Result<Option<(bool, u32)>> {
+        Ok(status(&self.read_pid_all(0x01, false)?))
+    }
+
+    /// Every module's trouble codes in `mode`: 03 for stored codes, 07 for pending ones.
+    pub fn read_codes(&mut self, mode: u8, can: bool) -> Result<Vec<String>> {
+        let answer = self.command(&format!("{mode:02X}"), NORMAL)?;
+        Ok(parse_codes(&answer, mode, can, self.header_len))
+    }
+}
+
+/// The light and code count from every module's answer to `01 01`: the light is on when any
+/// module has it on, and the counts add up.
+pub fn status(answers: &[(String, Vec<u8>)]) -> Option<(bool, u32)> {
+    let answers: Vec<_> = answers.iter().filter(|(_, d)| !d.is_empty()).collect();
+    if answers.is_empty() {
+        return None;
+    }
+    let mil = answers.iter().any(|(_, d)| d[0] & 0x80 != 0);
+    let count = answers.iter().map(|(_, d)| (d[0] & 0x7F) as u32).sum();
+    Some((mil, count))
+}
+
+/// A trouble code from its two bytes: P0171 for 01 71.
+pub fn dtc(a: u8, b: u8) -> String {
+    format!("{}{}{:X}{:02X}", ['P', 'C', 'B', 'U'][(a >> 6) as usize], (a >> 4) & 3, a & 0x0F, b)
+}
+
+/// The trouble codes in every module's answer to mode 03 or 07, each once. On CAN a count
+/// byte comes first; other protocols send the codes alone, padded with 0000.
+pub fn parse_codes(answer: &str, mode: u8, can: bool, header_len: usize) -> Vec<String> {
+    let mut codes = Vec::new();
+    for (_, payload) in responses(answer, header_len) {
+        if payload.first() != Some(&(mode + 0x40)) {
+            continue;
+        }
+        let body = &payload[if can { 2 } else { 1 }.min(payload.len())..];
+        for pair in body.chunks_exact(2) {
+            let code = dtc(pair[0], pair[1]);
+            if pair != [0, 0] && !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+    }
+    codes
 }
 
 /// The engine ECU answers from 7E8 (11-bit CAN) or 18DAF110 (29-bit); when it answers, its
@@ -184,6 +232,16 @@ pub fn parse_answers(answer: &str, pid: u8, header_len: usize) -> Vec<(String, V
 /// Every module's answer to a request in any service: `reply` is the service plus 0x40 (0x41
 /// for mode 01, 0x49 for mode 09).
 pub fn parse_response(answer: &str, reply: u8, pid: u8, header_len: usize) -> Vec<(String, Vec<u8>)> {
+    responses(answer, header_len)
+        .into_iter()
+        .filter(|(_, p)| p.len() >= 2 && p[0] == reply && p[1] == pid)
+        .map(|(m, p)| (m, p[2..].to_vec()))
+        .collect()
+}
+
+/// Every module's whole answer, put back together, as (module, bytes from the service byte
+/// on).
+fn responses(answer: &str, header_len: usize) -> Vec<(String, Vec<u8>)> {
     // Per module: the bytes so far and how many the whole answer has.
     let mut pieces: Vec<(String, Vec<u8>, usize)> = Vec::new();
     let mut numbered: (Vec<u8>, usize) = (Vec::new(), 0);
@@ -246,10 +304,6 @@ pub fn parse_response(answer: &str, reply: u8, pid: u8, header_len: usize) -> Ve
         payloads.push((String::new(), numbered.0));
     }
     payloads
-        .into_iter()
-        .filter(|(_, p)| p.len() >= 2 && p[0] == reply && p[1] == pid)
-        .map(|(m, p)| (m, p[2..].to_vec()))
-        .collect()
 }
 
 /// The VIN in a mode 09 PID 02 answer: a count byte, then 17 characters (some cars pad with
@@ -305,6 +359,35 @@ mod tests {
         assert_eq!(parse_answers(without, 0x70, 0), vec![(String::new(), data)]);
         // A first frame whose second piece never came is dropped.
         assert!(parse_answers("7E8 10 0C 41 70 07 0C B9 0C", 0x70, 3).is_empty());
+    }
+
+    #[test]
+    fn reads_trouble_codes() {
+        // No codes, from the engine and the transmission, as a real car answered.
+        assert!(parse_codes("7E8024300\n7E9024300", 0x03, true, 3).is_empty());
+        // Two codes from the engine, one from the transmission and the engine's again.
+        let answer = "7E8 06 43 02 01 71 03 00\n7E9 06 43 02 07 00 01 71";
+        assert_eq!(parse_codes(answer, 0x03, true, 3), ["P0171", "P0300", "P0700"]);
+        // Four codes take two CAN frames.
+        let long = "7E8 10 0A 43 04 01 71 03 00\n7E8 21 C1 23 41 00 00 00";
+        assert_eq!(parse_codes(long, 0x03, true, 3), ["P0171", "P0300", "U0123", "C0100"]);
+        // Older protocols: no count byte, padded with 0000.
+        assert_eq!(parse_codes("43 01 71 00 00 00 00", 0x03, false, 0), ["P0171"]);
+        // Pending codes answer as 47.
+        assert_eq!(parse_codes("7E8 04 47 01 04 20", 0x07, true, 3), ["P0420"]);
+        assert!(parse_codes("NO DATA", 0x07, true, 3).is_empty());
+        assert_eq!(dtc(0x91, 0x23), "B1123");
+    }
+
+    #[test]
+    fn reads_the_light() {
+        // Off in both modules, as a real car answered.
+        let off = parse_answers("7E8 06 41 01 00 07 E5 00\n7E9 06 41 01 00 04 00 00", 0x01, 3);
+        assert_eq!(status(&off), Some((false, 0)));
+        // On in the engine with two codes, one more in the transmission.
+        let on = parse_answers("7E8 06 41 01 82 07 E5 00\n7E9 06 41 01 01 04 00 00", 0x01, 3);
+        assert_eq!(status(&on), Some((true, 3)));
+        assert_eq!(status(&[]), None);
     }
 
     #[test]
