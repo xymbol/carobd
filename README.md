@@ -31,7 +31,8 @@ It asks the car which readings it supports (mode 01, every range up to E0) and r
 those. Every cycle: RPM, speed, engine load, throttle, boost (the turbo's own sensor, PID 70)
 and torque (PID 62). Every 2 s: coolant, oil and intake temperatures, battery voltage, fuel
 level, barometric pressure, the reference torque, and manifold pressure on cars with a boost
-sensor (every cycle without one). At most five updates a second.
+sensor (every cycle without one). At most five updates a second. On CAN, carobd asks for up
+to six readings in one request when the car answers that way, so a cycle is one round trip.
 
 Worked out from those: `boost_kpa`, boost as gauge pressure (the boost sensor, or manifold
 pressure without one, minus barometric: negative is vacuum), and `torque_nm` (torque percent

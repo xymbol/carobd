@@ -52,6 +52,8 @@ const FAILS_BEFORE_BACKOFF: u32 = 10;
 const BACKOFF: Duration = Duration::from_secs(30);
 /// How often the `obd` event is sent again with the latest learned ranges.
 const RANGES_EVERY: Duration = Duration::from_secs(15);
+/// CAN takes up to six PIDs in one request.
+const BATCH: usize = 6;
 /// How often the check engine light and the trouble codes are read.
 const CHECK_EVERY: Duration = Duration::from_secs(30);
 
@@ -190,6 +192,8 @@ struct Session {
     fails: std::collections::HashMap<u8, (u32, Instant)>,
     /// The car reports the check engine light (mode 01 PID 01).
     status: bool,
+    /// The car answers several PIDs in one request, so a cycle is one round trip.
+    batch: bool,
 }
 
 /// The check engine light and the trouble codes behind it.
@@ -275,7 +279,24 @@ impl Session {
             profile,
             fails: Default::default(),
             status: supported.contains(&0x01),
+            batch: false,
         })
+        .map(|mut session| {
+            session.batch = session.try_batch(elm);
+            session
+        })
+    }
+
+    /// Whether the car answers two readings asked together, as CAN cars should; otherwise
+    /// carobd asks one at a time.
+    fn try_batch<T: Read + Write>(&self, elm: &mut elm::Elm<T>) -> bool {
+        let pair: Vec<_> = self.pids.iter().filter(|p| batchable(p)).take(2).map(|p| (p.pid, p.bytes)).collect();
+        if !self.protocol.contains("CAN") || pair.len() < 2 {
+            return false;
+        }
+        let ok = elm.read_many(&pair).is_ok_and(|answers| pair.iter().all(|(p, _)| answers.iter().any(|(_, q, _)| q == p)));
+        eprintln!("carobd: {}", if ok { "asking several readings per request" } else { "asking one reading per request" });
+        ok
     }
 
     /// The check engine light and the codes behind it; None when the car does not report it.
@@ -296,6 +317,7 @@ impl Session {
 
     /// Reads the fast PIDs, and the slow ones when `slow`, into `values`.
     fn read<T: Read + Write>(&mut self, elm: &mut elm::Elm<T>, slow: bool, values: &mut Map<String, Value>) -> Result<()> {
+        let mut due = Vec::new();
         for pid in self.pids.clone() {
             let fast = pid.fast && !(pid.pid == 0x0B && self.boost_sensor);
             if !fast && !slow {
@@ -308,9 +330,23 @@ impl Session {
             {
                 continue;
             }
-            let value = elm
-                .read_pid(pid.pid, false)?
-                .and_then(|d| if d.len() >= pid.bytes { (pid.decode)(&d) } else { None });
+            due.push(pid);
+        }
+        let decode = |pid: &pids::Pid, d: Option<Vec<u8>>| d.and_then(|d| if d.len() >= pid.bytes { (pid.decode)(&d) } else { None });
+        let mut read = Vec::new();
+        let (together, alone): (Vec<_>, Vec<_>) = due.into_iter().partition(|p| self.batch && batchable(p));
+        for group in together.chunks(BATCH) {
+            let sizes: Vec<_> = group.iter().map(|p| (p.pid, p.bytes)).collect();
+            let answers = elm.read_many(&sizes)?;
+            for pid in group {
+                let mine = answers.iter().filter(|(_, p, _)| *p == pid.pid).map(|(m, _, d)| (m.clone(), d.clone())).collect();
+                read.push((*pid, decode(pid, elm::choose(mine))));
+            }
+        }
+        for pid in alone {
+            read.push((pid, decode(pid, elm.read_pid(pid.pid, false)?)));
+        }
+        for (pid, value) in read {
             self.profile.record(pid.key, value);
             let entry = self.fails.entry(pid.pid).or_insert((0, Instant::now()));
             entry.1 = Instant::now();
@@ -336,6 +372,11 @@ impl Session {
         self.profile.save(false);
         Ok(())
     }
+}
+
+/// Readings of a fixed length, which can share a request: boost (PID 70) varies by car.
+fn batchable(pid: &pids::Pid) -> bool {
+    pid.pid != 0x70
 }
 
 /// One connection: set the adapter up, find what the car supports, then read until it fails.

@@ -17,7 +17,8 @@ carobd: OBD-II reader (Rust) for the car-screen apps. Publishes `engine` events 
   engine (7E8). carobd keeps asking every module, with headers on (ATH1) so each answer names
   its module: supported lists are merged (a reading only another module offers is still
   read) and the engine's answer wins when several answer. Never narrow to one module or one
-  car's readings. About 3.5 updates a second over Bluetooth.
+  car's readings. On CAN the fast readings share one request (boost, PID 70, alone), which
+  reaches the five-a-second cap over Bluetooth; one at a time it was about 2.5 to 3.5.
 
 Commit titles 50 characters at most, no em or en dashes; trailers read `Co-authored-by:`.
 

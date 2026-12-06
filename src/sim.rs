@@ -134,6 +134,20 @@ fn answer(adapter: &mut Adapter, cmd: &str, supported: &[u8], t: f64) -> String 
             payload.extend(b"VF3SIMULATOR00001");
             frames(adapter, &payload).join("\r")
         }
+        // Several PIDs at once, as CAN allows: each one the car supports, then its data.
+        c if c.len() > 4 && c.len() <= 14 && c.len() % 2 == 0 && c.starts_with("01") => {
+            let Ok(asked) = (2..c.len()).step_by(2).map(|i| u8::from_str_radix(&c[i..i + 2], 16)).collect::<Result<Vec<_>, _>>()
+            else {
+                return "?".into();
+            };
+            let mut all = vec![0x41];
+            for pid in asked.into_iter().filter(|p| supported.contains(p) && *p != 0x01 && p % 0x20 != 0) {
+                all.push(pid);
+                all.extend(reading(pid, t));
+            }
+            adapter.searched = true;
+            if all.len() == 1 { "NO DATA".into() } else { frames(adapter, &all).join("\r") }
+        }
         c if c.len() == 4 && c.starts_with("01") => {
             let Ok(pid) = u8::from_str_radix(&c[2..], 16) else { return "?".into() };
             let data = if pid % 0x20 == 0 {
@@ -287,6 +301,18 @@ mod tests {
         let text = answer(&mut a, "0170", &supported, 0.0);
         assert!(text.starts_with("00C\r0: 41 70"), "{text}");
         assert_eq!(crate::elm::parse_answers(&text.replace('\r', "\n"), 0x70, 0).len(), 1);
+    }
+
+    // Several readings in one request come back in the shape carobd reads.
+    #[test]
+    fn answers_several_at_once() {
+        let mut a = Adapter { echo: false, spaces: true, searched: true, headers: true, codes: Vec::new() };
+        let supported = [0x0C, 0x0D, 0x04];
+        let text = answer(&mut a, "010C0D045C", &supported, 0.0).replace('\r', "\n");
+        let sizes = [(0x0C, 2), (0x0D, 1), (0x04, 1), (0x5C, 1)];
+        let pids: Vec<u8> = crate::elm::parse_many(&text, &sizes, 3).iter().map(|(_, p, _)| *p).collect();
+        assert_eq!(pids, [0x0C, 0x0D, 0x04]);
+        assert_eq!(answer(&mut a, "015C2F", &supported, 0.0), "NO DATA");
     }
 
     // The check engine light and codes come back in the shape carobd reads.

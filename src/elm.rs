@@ -152,6 +152,14 @@ impl<T: Read + Write> Elm<T> {
         Ok(parse_answers(&answer, pid, self.header_len))
     }
 
+    /// Several readings in one request (CAN takes up to six), as (module, PID, data). `sizes`
+    /// gives each PID's answer length, to split the answer; ask only PIDs of a fixed length.
+    pub fn read_many(&mut self, sizes: &[(u8, usize)]) -> Result<Vec<(String, u8, Vec<u8>)>> {
+        let request: String = sizes.iter().map(|(p, _)| format!("{p:02X}")).collect();
+        let answer = self.command(&format!("01{request}"), NORMAL)?;
+        Ok(parse_many(&answer, sizes, self.header_len))
+    }
+
     /// Whether any module has the check engine light on, and how many codes they store (mode
     /// 01 PID 01); None when no module answers.
     pub fn read_status(&mut self) -> Result<Option<(bool, u32)>> {
@@ -163,6 +171,27 @@ impl<T: Read + Write> Elm<T> {
         let answer = self.command(&format!("{mode:02X}"), NORMAL)?;
         Ok(parse_codes(&answer, mode, can, self.header_len))
     }
+}
+
+/// Every module's answer to a request for several PIDs: `41`, then each PID it has, followed
+/// by its data. A module answers only the PIDs it supports, in any order; an unknown PID or a
+/// short answer ends that module's list.
+pub fn parse_many(answer: &str, sizes: &[(u8, usize)], header_len: usize) -> Vec<(String, u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    for (module, payload) in responses(answer, header_len) {
+        if payload.first() != Some(&0x41) {
+            continue;
+        }
+        let mut i = 1;
+        while i < payload.len() {
+            let pid = payload[i];
+            let Some(&(_, size)) = sizes.iter().find(|(p, _)| *p == pid) else { break };
+            let Some(data) = payload.get(i + 1..i + 1 + size) else { break };
+            out.push((module.clone(), pid, data.to_vec()));
+            i += 1 + size;
+        }
+    }
+    out
 }
 
 /// The light and code count from every module's answer to `01 01`: the light is on when any
@@ -377,6 +406,26 @@ mod tests {
         assert_eq!(parse_codes("7E8 04 47 01 04 20", 0x07, true, 3), ["P0420"]);
         assert!(parse_codes("NO DATA", 0x07, true, 3).is_empty());
         assert_eq!(dtc(0x91, 0x23), "B1123");
+    }
+
+    #[test]
+    fn reads_several_at_once() {
+        let sizes = [(0x0C, 2), (0x0D, 1), (0x04, 1), (0x11, 1), (0x0B, 1)];
+        // The engine answers all five in two CAN frames; the transmission only load and speed.
+        let answer = "7E8 10 0C 41 0C 0C EC 0D 00\n7E8 21 04 4B 11 24 0B 32 00\n7E9 05 41 04 00 0D 00";
+        let all = parse_many(answer, &sizes, 3);
+        let engine: Vec<_> = all.iter().filter(|(m, _, _)| m == "7E8").map(|(_, p, d)| (*p, d.clone())).collect();
+        assert_eq!(engine, vec![(0x0C, vec![0x0C, 0xEC]), (0x0D, vec![0]), (0x04, vec![0x4B]), (0x11, vec![0x24]), (0x0B, vec![0x32])]);
+        assert_eq!(all.iter().filter(|(m, _, _)| m == "7E9").count(), 2);
+        // The engine's load wins over the transmission's 0.
+        let load: Vec<_> = all.iter().filter(|(_, p, _)| *p == 0x04).map(|(m, _, d)| (m.clone(), d.clone())).collect();
+        assert_eq!(choose(load), Some(vec![0x4B]));
+        // Headers off, numbered pieces.
+        let without = "00C\n0: 41 0C 0C EC 0D 00\n1: 04 4B 11 24 0B 32 00";
+        assert_eq!(parse_many(without, &sizes, 0).len(), 5);
+        // A PID it was not asked for ends the list rather than misreading the rest.
+        assert_eq!(parse_many("7E8 06 41 0D 00 5C 50 00", &sizes, 3).len(), 1);
+        assert!(parse_many("NO DATA", &sizes, 3).is_empty());
     }
 
     #[test]
