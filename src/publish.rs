@@ -2,13 +2,13 @@
 //! libs/events). A new client gets `hello`, then the latest `obd` and `engine` events, then
 //! live ones. A client more than 256 lines behind is dropped.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -19,6 +19,9 @@ const BACKLOG: usize = 256;
 struct Shared {
     clients: Vec<SyncSender<String>>,
     latest: Vec<(String, String)>,
+    /// Apps connected now, and when the last one left.
+    listening: usize,
+    last_left: Option<Instant>,
 }
 
 pub struct Publisher {
@@ -82,6 +85,19 @@ impl Publisher {
                         first.push_str(l);
                     }
                     s.clients.push(tx);
+                    s.listening += 1;
+                }
+                // Apps never write, so a read ends only when the app hangs up: that is how
+                // carobd knows nobody is listening, even with no events going out.
+                if let Ok(mut hangup) = stream.try_clone() {
+                    let shared = shared.clone();
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 64];
+                        while matches!(hangup.read(&mut buf), Ok(n) if n > 0) {}
+                        let mut s = shared.lock().unwrap();
+                        s.listening -= 1;
+                        s.last_left = Some(Instant::now());
+                    });
                 }
                 thread::spawn(move || {
                     let mut stream = stream;
@@ -111,6 +127,12 @@ impl Publisher {
             Err(TrySendError::Full(_)) => false,
             Err(TrySendError::Disconnected(_)) => false,
         });
+    }
+
+    /// Whether an app is listening, or one left less than `grace` ago.
+    pub fn wanted(&self, grace: Duration) -> bool {
+        let s = self.shared.lock().unwrap();
+        s.listening > 0 || s.last_left.is_some_and(|t| t.elapsed() < grace)
     }
 
     pub fn path(&self) -> &Path {
@@ -169,6 +191,24 @@ mod tests {
         assert!(path.exists());
         let p = Publisher::start(&path).unwrap();
         assert!(UnixStream::connect(&path).is_ok());
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn knows_when_an_app_is_listening() {
+        let dir = std::env::temp_dir().join(format!("carobd-test-listening-{}", std::process::id()));
+        let path = dir.join("obd.sock");
+        let p = Publisher::start(&path).unwrap();
+        let grace = Duration::from_secs(60);
+        assert!(!p.wanted(grace));
+        let app = UnixStream::connect(&path).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(p.wanted(Duration::ZERO));
+        drop(app);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!p.wanted(Duration::ZERO));
+        assert!(p.wanted(grace));
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);
     }

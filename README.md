@@ -27,9 +27,10 @@ target/release/carobd --tcp 127.0.0.1:35000
 
 ## Run as a service
 
-carobd can run on its own as a user service, so no app has to start it. It keeps trying the
-adapter, so it connects whenever the car is on and in range. Install it and name the
-adapter, with the same options as the command line:
+carobd can run on its own as a user service, so no app has to start it. It uses the adapter
+only while an app is listening on its socket: the first app to connect brings it up, and a
+minute after the last one leaves it lets the adapter go, so the adapter can sleep and a phone
+app can use it. Install it and name the adapter, with the same options as the command line:
 
 ```sh
 cargo install --path . --root ~/.cargo
@@ -39,8 +40,9 @@ cp carobd.service ~/.config/systemd/user/
 systemctl --user enable --now carobd
 ```
 
-Only one app can use the adapter at a time: stop the service (`systemctl --user stop carobd`)
-before a phone app or `carobd --once`, and start it again after. Its log:
+Only one app can use the adapter at a time: while gauges or cartop is open, stop the service
+(`systemctl --user stop carobd`) before a phone app or `carobd --once`, and start it again
+after. Its log:
 `journalctl --user -u carobd`.
 
 ## What it reads
@@ -90,6 +92,7 @@ ones:
 {"event":"engine","t":1795995749.4,"rpm":2150,"speed_kmh":48,"load_pct":34,"throttle_pct":18,"coolant_c":89,"oil_c":95,"intake_c":28,"battery_v":14.1,"fuel_pct":62,"boost_kpa":45.2,"boost_sensor_kpa":146.2,"map_kpa":140,"baro_kpa":101,"torque_nm":175,"torque_pct":70,"torque_ref_nm":250}
 {"event":"obd","t":1795995760.1,"state":"disconnected","error":"..."}
 {"event":"engine","t":1795995760.1,"stale":true}
+{"event":"obd","t":1795995821.3,"state":"idle"}
 ```
 
 Every module that answers is read: on CAN, answers carry the module's identifier, the
@@ -97,7 +100,9 @@ supported lists of all modules are merged, and when several modules answer the s
 the engine's (7E8) wins, otherwise the lowest address. One car's transmission reports engine
 load as 0 next to the engine's real value; without this the reading flickered. Fields no
 module supports are left out. When the adapter goes away carobd says so,
-sends one `engine` with `"stale": true`, and keeps trying every 3 s.
+sends one `engine` with `"stale": true`, and keeps trying every 3 s. With no app listening
+for a minute it sends `"state": "idle"` and a stale `engine`, and stops using the adapter
+until an app connects.
 
 ## OBDLink MX+
 

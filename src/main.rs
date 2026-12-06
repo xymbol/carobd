@@ -49,6 +49,9 @@ const FAILS_BEFORE_BACKOFF: u32 = 10;
 const BACKOFF: Duration = Duration::from_secs(30);
 /// How often the `obd` event is sent again with the latest learned ranges.
 const RANGES_EVERY: Duration = Duration::from_secs(15);
+/// With no app listening this long, carobd lets the adapter go, so it can sleep and a phone
+/// app can have it; the next app to connect brings it back.
+const IDLE_AFTER: Duration = Duration::from_secs(60);
 /// CAN takes up to six PIDs in one request.
 const BATCH: usize = 6;
 /// How often the check engine light and the trouble codes are read.
@@ -140,13 +143,30 @@ fn main() -> Result<()> {
     // The same failure again (the car away all night, as a service) is not logged or sent
     // again: one line per change, not one every RETRY.
     let mut last_error = None;
+    let mut idle = false;
     loop {
         if STOP.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
+        if !publisher.wanted(IDLE_AFTER) {
+            if !idle {
+                eprintln!("carobd: no app is listening; the adapter is free");
+                publisher.publish("obd", json!({"state": "idle"}));
+                publisher.publish("engine", json!({"stale": true}));
+                idle = true;
+                last_error = None;
+            }
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        if idle {
+            eprintln!("carobd: an app is listening; connecting");
+            idle = false;
+        }
         let mut connected = false;
         match run(&link, &publisher, &mut connected) {
-            Ok(()) => return Ok(()),
+            // Stopped, or nobody listening any more.
+            Ok(()) => continue,
             Err(e) => {
                 let error = format!("{e:#}");
                 if connected || last_error.as_ref() != Some(&error) {
@@ -416,7 +436,7 @@ fn run(link: &Link, publisher: &Publisher, connected: &mut bool) -> Result<()> {
     let mut last_check = Instant::now();
     let mut changed = false;
     let result = loop {
-        if STOP.load(std::sync::atomic::Ordering::Relaxed) {
+        if STOP.load(std::sync::atomic::Ordering::Relaxed) || !publisher.wanted(IDLE_AFTER) {
             break Ok(());
         }
         // A change in the light goes out at once; otherwise with the ranges.
