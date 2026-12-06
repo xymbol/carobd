@@ -56,11 +56,18 @@ impl Publisher {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         }
-        if path.exists() {
-            if UnixStream::connect(path).is_ok() {
-                bail!("{} is served by another process", path.display());
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            use std::os::unix::fs::FileTypeExt;
+            // Only a socket nobody serves is left over from an earlier run; anything else at
+            // the path (a typo in --socket) is not ours to delete.
+            if !meta.file_type().is_socket() {
+                bail!("{} exists and is not a socket", path.display());
             }
-            std::fs::remove_file(path)?;
+            match UnixStream::connect(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => std::fs::remove_file(path)?,
+                Ok(_) => bail!("{} is served by another process", path.display()),
+                Err(e) => return Err(e).with_context(|| format!("{} is in use", path.display())),
+            }
         }
         let listener = UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
         let publisher = Self { shared: Arc::default(), path: path.to_owned() };
@@ -140,5 +147,29 @@ mod tests {
         drop(p);
         assert!(!path.exists());
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn keeps_a_file_that_is_not_a_socket() {
+        let dir = std::env::temp_dir().join(format!("carobd-test-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "keep me").unwrap();
+        assert!(Publisher::start(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replaces_a_stale_socket() {
+        let dir = std::env::temp_dir().join(format!("carobd-test-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("obd.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let p = Publisher::start(&path).unwrap();
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
