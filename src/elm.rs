@@ -78,9 +78,10 @@ impl<T: Read + Write> Elm<T> {
                 bail!("{cmd} answered {answer:?}");
             }
         }
-        // OBDLink's STN chips say what they are to STI; plain ELM327s answer "?".
+        // OBDLink's STN chips say what they are to STI; plain ELM327s answer "?", and some
+        // clones "OK".
         let stn = self.command("STI", NORMAL).unwrap_or_default();
-        let adapter = if !stn.is_empty() && !stn.contains('?') {
+        let adapter = if stn.starts_with("STN") {
             stn
         } else {
             self.command("ATI", NORMAL).unwrap_or_default()
@@ -511,5 +512,24 @@ mod tests {
         assert_eq!(elm.read_pid(0x0C, true).unwrap(), Some(vec![0x1A, 0xF8]));
         assert_eq!(elm.protocol(), "AUTO, ISO 15765-4 (CAN 11/500)");
         assert_eq!(elm.read_pid(0x5C, false).unwrap(), None);
+    }
+
+    #[test]
+    fn names_a_clone_that_says_ok_to_sti() {
+        let script = Script {
+            answers: vec![
+                ("ATZ", "ELM327 v2.1"),
+                ("ATE0", "OK"),
+                ("ATL0", "OK"),
+                ("ATS0", "OK"),
+                ("ATH0", "OK"),
+                ("ATSP0", "OK"),
+                ("STI", "OK"),
+                ("ATI", "ELM327 v2.1"),
+            ],
+            out: Vec::new(),
+            echo: true,
+        };
+        assert_eq!(Elm::new(script).init().unwrap().adapter, "ELM327 v2.1");
     }
 }
