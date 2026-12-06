@@ -1,0 +1,14 @@
+[Unit]
+Description=carobd: the car's engine data for carscreen's apps
+Documentation=https://github.com/xymbol/carobd
+
+[Service]
+# The adapter comes from ~/.config/carobd/config; carobd retries it every 3 s by itself.
+ExecStart=%h/.cargo/bin/carobd
+Restart=on-failure
+RestartSec=5
+# A missing or wrong config: only an edit fixes it.
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=default.target

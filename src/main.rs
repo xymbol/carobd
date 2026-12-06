@@ -2,6 +2,7 @@
 //! over Bluetooth, a USB adapter, or the built-in simulator over TCP) and publishes it as
 //! `engine` events on a local socket for apps such as gauges and cartop.
 
+mod config;
 mod elm;
 mod pids;
 mod profile;
@@ -19,11 +20,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
+use config::{Link, Options};
 use profile::Profile;
 use publish::Publisher;
 
 const USAGE: &str = "\
-usage: carobd (--bt ADDRESS [--channel N] | --serial PATH [--baud N] | --tcp HOST:PORT) [--socket PATH] [--once]
+usage: carobd [--bt ADDRESS [--channel N] | --serial PATH [--baud N] | --tcp HOST:PORT] [--socket PATH] [--once]
        carobd sim [--listen HOST:PORT] [--without PID,...] [--mil CODE,...]
 
   --bt ADDRESS    a paired Bluetooth Classic adapter, such as the OBDLink MX+ (channel 1)
@@ -31,15 +33,10 @@ usage: carobd (--bt ADDRESS [--channel N] | --serial PATH [--baud N] | --tcp HOS
   --tcp ADDR      a Wi-Fi adapter or the simulator (127.0.0.1:35000)
   --socket PATH   where apps read engine events ($XDG_RUNTIME_DIR/carscreen/obd.sock)
   --once          read every supported value once, print it as JSON and exit
+                  Without an adapter, carobd reads one from ~/.config/carobd/config.
   sim             an ELM327 stand-in in a running car, for testing without one
   --without       PIDs the simulated car does not support, in hex (5C for oil temperature)
   --mil           trouble codes that light the simulated car's check engine light (P0171,P0300)";
-
-enum Link {
-    Bluetooth(String, u8),
-    Serial(PathBuf, u32),
-    Tcp(String),
-}
 
 /// Slow readings (temperatures, fuel, battery) are read this often; fast ones every cycle.
 const SLOW_EVERY: Duration = Duration::from_secs(2);
@@ -88,28 +85,31 @@ fn main() -> Result<()> {
         return sim::run(options);
     }
 
-    let (mut link, mut socket, mut once, mut channel, mut baud) = (None, publish::default_path(), false, 1u8, 115200u32);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--bt" => link = Some(Link::Bluetooth(args.next().context("--bt ADDRESS")?, 0)),
-            "--channel" => channel = args.next().context("--channel N")?.parse()?,
-            "--serial" => link = Some(Link::Serial(args.next().context("--serial PATH")?.into(), 0)),
-            "--baud" => baud = args.next().context("--baud N")?.parse()?,
-            "--tcp" => link = Some(Link::Tcp(args.next().context("--tcp HOST:PORT")?)),
-            "--socket" => socket = args.next().context("--socket PATH")?.into(),
-            "--once" => once = true,
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            _ => bail!("unknown argument {arg}\n{USAGE}"),
-        }
-    }
-    let link = match link.context(USAGE)? {
-        Link::Bluetooth(a, _) => Link::Bluetooth(a, channel),
-        Link::Serial(p, _) => Link::Serial(p, baud),
-        tcp => tcp,
+    let cli = match Options::parse(args) {
+        Ok(cli) => cli,
+        Err(e) => bail!("{e:#}\n{USAGE}"),
     };
+    if cli.help {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    // An adapter on the command line skips the config file; otherwise the file names it, and
+    // the command line's other options (--socket, --once) still apply.
+    let options = if cli.link.is_some() {
+        cli
+    } else {
+        let path = config::path();
+        match config::read(&path).map(|file| file.merge(cli)) {
+            Ok(options) => options,
+            Err(e) => {
+                eprintln!("carobd: {e:#}\n{}", config::example(&path));
+                std::process::exit(config::EX_CONFIG);
+            }
+        }
+    };
+    let Options { link, socket, once, .. } = options;
+    let link = link.context(USAGE)?;
+    let socket = socket.unwrap_or_else(publish::default_path);
 
     if once {
         let mut elm = elm::Elm::new(open(&link)?);
@@ -137,16 +137,24 @@ fn main() -> Result<()> {
         // SAFETY: the handler only stores to an atomic.
         unsafe { libc::signal(signal, on_signal as *const () as libc::sighandler_t) };
     }
+    // The same failure again (the car away all night, as a service) is not logged or sent
+    // again: one line per change, not one every RETRY.
+    let mut last_error = None;
     loop {
         if STOP.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
-        match run(&link, &publisher) {
+        let mut connected = false;
+        match run(&link, &publisher, &mut connected) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                eprintln!("carobd: {e:#}; trying again in {}s", RETRY.as_secs());
-                publisher.publish("obd", json!({"state": "disconnected", "error": format!("{e:#}")}));
-                publisher.publish("engine", json!({"stale": true}));
+                let error = format!("{e:#}");
+                if connected || last_error.as_ref() != Some(&error) {
+                    eprintln!("carobd: {error}; trying again every {}s", RETRY.as_secs());
+                    publisher.publish("obd", json!({"state": "disconnected", "error": error}));
+                    publisher.publish("engine", json!({"stale": true}));
+                    last_error = Some(error);
+                }
             }
         }
         thread::sleep(RETRY);
@@ -380,10 +388,13 @@ fn batchable(pid: &pids::Pid) -> bool {
 }
 
 /// One connection: set the adapter up, find what the car supports, then read until it fails.
-fn run(link: &Link, publisher: &Publisher) -> Result<()> {
+/// Reads the car until the link fails or carobd is stopped; `connected` says whether it got
+/// as far as reading.
+fn run(link: &Link, publisher: &Publisher, connected: &mut bool) -> Result<()> {
     let mut elm = elm::Elm::new(open(link)?);
     let identity = elm.init()?;
     let mut session = Session::start(&mut elm, None)?;
+    *connected = true;
     eprintln!("carobd: {} on {}; reading {}", identity.adapter, session.protocol, session.names().join(", "));
     let mut trouble = session.check(&mut elm)?;
     if let Some(t) = trouble.as_ref().filter(|t| t.mil) {

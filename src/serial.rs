@@ -7,6 +7,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+/// The speeds `open` sets.
+pub const BAUDS: [u32; 4] = [9600, 38400, 115200, 230400];
+
 pub struct Serial {
     file: File,
 }

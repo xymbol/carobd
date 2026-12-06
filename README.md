@@ -25,6 +25,24 @@ target/release/carobd sim --mil P0171,P0300           # a car with the check eng
 target/release/carobd --tcp 127.0.0.1:35000
 ```
 
+## Run as a service
+
+carobd can run on its own as a user service, so no app has to start it. It keeps trying the
+adapter, so it connects whenever the car is on and in range. Install it and name the
+adapter, with the same options as the command line:
+
+```sh
+cargo install --path . --root ~/.cargo
+mkdir -p ~/.config/carobd ~/.config/systemd/user
+echo "--bt 00:04:3E:AB:CD:EF" > ~/.config/carobd/config
+cp carobd.service ~/.config/systemd/user/
+systemctl --user enable --now carobd
+```
+
+Only one app can use the adapter at a time: stop the service (`systemctl --user stop carobd`)
+before a phone app or `carobd --once`, and start it again after. Its log:
+`journalctl --user -u carobd`.
+
 ## What it reads
 
 It asks the car which readings it supports (mode 01, every range up to E0) and reads only
